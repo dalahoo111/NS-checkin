@@ -1,0 +1,18 @@
+{# 主题首帧引导：必须在任何样式生效前写好 data-theme，否则会先闪一下浅色。
+   逻辑与 static/theme.js 的 resolve() 保持一致：明确选了 light/dark 就用它，
+   system（含非法值/读不到）跟随 prefers-color-scheme。 #}
+<script>
+(function () {
+  try {
+    var v = localStorage.getItem('ns-theme');
+    if (v !== 'light' && v !== 'dark' && v !== 'system') v = 'system';
+    var dark = v === 'dark' ||
+      (v === 'system' && !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches));
+    var root = document.documentElement;
+    root.setAttribute('data-theme', dark ? 'dark' : 'light');
+    root.dataset.themePref = v;
+  } catch (e) {
+    document.documentElement.setAttribute('data-theme', 'light');
+  }
+})();
+</script>

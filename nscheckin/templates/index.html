@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NodeSeek 每日签到</title>
+  {% include "_theme_boot.html" %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body class="app">
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="16" rx="3"/><path d="M8 2.8v3.4M16 2.8v3.4M3.5 9.5h17"/><path d="m8.6 14.6 2.3 2.2 4.6-4.6"/></svg>
+      </span>
+      <span class="brand-text">
+        <span class="brand-title">NodeSeek 每日签到</span>
+        <span class="brand-sub">自动签到控制台</span>
+      </span>
+    </div>
+    <span id="schedule-badge" class="badge schedule">排程：—</span>
+    <div class="topbar-right">
+      <label class="theme-switch" title="主题：跟随系统 / 日间 / 夜间">
+        <span class="theme-icon" aria-hidden="true">🌗</span>
+        <select id="theme-select" aria-label="主题模式">
+          <option value="system">跟随系统</option>
+          <option value="light">日间</option>
+          <option value="dark">夜间</option>
+        </select>
+      </label>
+      <button class="ghost icon-btn" id="btn-refresh" title="刷新数据">刷新</button>
+      <form method="post" action="{{ url_for('logout') }}" class="inline">
+        <button class="ghost icon-btn btn-logout" type="submit" title="退出登录">退出</button>
+      </form>
+    </div>
+  </div>
+</header>
+
+<main>
+  <p id="toast" class="toast" hidden></p>
+
+  <section class="stats" aria-label="今日概览">
+    <div class="stat">
+      <span class="stat-label">账号</span>
+      <span class="stat-value" id="stat-accounts">—</span>
+      <span class="stat-sub" id="stat-accounts-sub">&nbsp;</span>
+    </div>
+    <div class="stat">
+      <span class="stat-label">今日已签</span>
+      <span class="stat-value" id="stat-today">—</span>
+      <span class="stat-meter" aria-hidden="true"><span id="stat-today-bar"></span></span>
+    </div>
+    <div class="stat">
+      <span class="stat-label">登录状态</span>
+      <span class="stat-value" id="stat-login">—</span>
+      <span class="stat-sub" id="stat-login-sub">&nbsp;</span>
+    </div>
+    <div class="stat">
+      <span class="stat-label">下次执行</span>
+      <span class="stat-value" id="stat-next">—</span>
+      <span class="stat-sub" id="stat-next-sub">&nbsp;</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div class="card-title">
+        <h2>账号</h2>
+        <p class="card-desc">签到方式、登录状态与通知，一屏管理</p>
+      </div>
+      <div class="actions">
+        <button id="btn-run-all">全部立即签到</button>
+        <button class="ghost" id="btn-add">＋ 添加账号</button>
+      </div>
+    </div>
+
+    <div id="account-list" class="account-list"></div>
+    <p id="account-empty" class="empty" hidden>还没有账号，点右上角「添加账号」。</p>
+
+    <form id="account-form" class="subcard modal" hidden>
+      <div class="modal-head">
+        <h3 id="form-title">添加账号</h3>
+        <p class="card-desc">敏感字段加密存储；留空表示不修改</p>
+      </div>
+      <input type="hidden" name="id" value="">
+      <div class="grid">
+        <label>备注名 <input name="label" placeholder="例如：主号 / 小号A"></label>
+        <label>登录方式
+          <select name="login_mode" id="form-login-mode">
+            <option value="password">账号密码（可能要求 2FA 动态码）</option>
+            <option value="email">邮箱动态验证码</option>
+            <option value="sms">短信动态验证</option>
+          </select>
+        </label>
+        <label id="field-username">用户名 / 注册邮箱 <input name="username" autocomplete="off" placeholder="NodeSeek 用户名或注册邮箱"></label>
+        <label id="field-password">密码 <input type="password" name="password" autocomplete="new-password" placeholder="留空则不修改"></label>
+        <label id="field-phone">手机号（含国家码） <input name="phone" autocomplete="off" placeholder="+8613800138000"></label>
+        <label>签到模式
+          <select name="mode">
+            <option value="fixed">固定签到（稳定 5 鸡腿）</option>
+            <option value="lucky">运气签到（试试手气）</option>
+          </select>
+        </label>
+        <label>TG Bot Token <input name="tg_bot_token" autocomplete="off" placeholder="123456:ABC… 留空则不修改"></label>
+        <label>TG Chat ID <input name="tg_chat_id" autocomplete="off" placeholder="例如 123456789"></label>
+      </div>
+      <p class="hint" id="mode-hint"></p>
+      <div class="checks">
+        <label class="chk"><input type="checkbox" name="enabled" value="1" checked> 启用</label>
+        <label class="chk"><input type="checkbox" name="tg_enabled" value="1"> 启用 TG 通知</label>
+        <label class="chk"><input type="checkbox" name="tg_only_fail" value="1"> 仅失败时通知</label>
+      </div>
+      <div class="actions modal-actions">
+        <button type="button" class="ghost" id="btn-cancel">取消</button>
+        <button type="submit">保存</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div class="card-title">
+        <h2>设置</h2>
+        <p class="card-desc">调度时间与打码服务，对所有账号生效</p>
+      </div>
+    </div>
+    <form id="settings-form">
+      <div class="settings-groups">
+        <fieldset class="group">
+          <legend>调度</legend>
+          <div class="grid grid-2">
+            <label class="span-2">执行方式
+              <select name="schedule_mode">
+                <option value="fixed">每天固定时间</option>
+                <option value="window">每天随机窗口内</option>
+              </select>
+            </label>
+            <label class="span-2 field-fixed">固定时间 <input name="fixed_time" placeholder="09:30" pattern="\d{1,2}:\d{2}"></label>
+            <label class="field-window">窗口开始 <input name="window_start" placeholder="09:00" pattern="\d{1,2}:\d{2}"></label>
+            <label class="field-window">窗口结束 <input name="window_end" placeholder="21:00" pattern="\d{1,2}:\d{2}"></label>
+          </div>
+          <div class="checks">
+            <label class="chk"><input type="checkbox" name="catch_up" value="1"> 当天错过自动补跑</label>
+          </div>
+        </fieldset>
+        <fieldset class="group">
+          <legend>打码服务</legend>
+          <div class="grid grid-2">
+            <label class="span-2">打码服务
+              <select name="solver_type">
+                <option value="none">未配置（Cookie 失效时仅告警）</option>
+                <option value="yescaptcha">YesCaptcha（托管，付费密钥）</option>
+                <option value="cloudfreed">CloudFreed（自建，填服务地址）</option>
+                <option value="browser">自建浏览器打码（ns-solver，推荐）</option>
+              </select>
+            </label>
+            <label class="span-2 field-solver">打码服务地址 <input name="solver_base" placeholder="自建: https://solver.example.com　CloudFreed: http://127.0.0.1:3000"></label>
+            <label class="span-2 field-solver">打码密钥 <input type="password" name="solver_client_key" autocomplete="off" placeholder="留空则不修改"></label>
+          </div>
+          <div class="checks">
+            <label class="chk"><input type="checkbox" name="solver_advanced" value="1"> YesCaptcha 使用 M1 类型</label>
+          </div>
+        </fieldset>
+      </div>
+      <div class="actions form-foot"><button type="submit">保存设置</button></div>
+    </form>
+
+    <details class="subcard fold">
+      <summary>修改面板口令</summary>
+      <form id="password-form" class="grid">
+        <label>当前口令 <input type="password" name="current_password" autocomplete="current-password"></label>
+        <label>新口令 <input type="password" name="new_password" autocomplete="new-password" minlength="8"></label>
+        <div class="actions align-end"><button type="submit">更新口令</button></div>
+      </form>
+    </details>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div class="card-title">
+        <h2>最近记录</h2>
+        <p class="card-desc">最近 40 次签到执行结果</p>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table id="runs-table">
+        <thead><tr><th>时间</th><th>账号</th><th>模式</th><th>结果</th><th>说明</th><th>TG</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer class="foot">NodeSeek 每日签到 · 自托管面板</footer>
+</main>
+
+<script>window.NS_CSRF = {{ csrf|tojson }};</script>
+<script src="{{ url_for('static', filename='theme.js') }}"></script>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

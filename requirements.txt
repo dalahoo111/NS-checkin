@@ -1,0 +1,7 @@
+# 运行依赖（Python 3.11+）
+Flask
+waitress
+APScheduler
+curl_cffi
+cryptography
+requests

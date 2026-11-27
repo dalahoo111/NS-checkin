@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登录 · NodeSeek 签到面板</title>
+  {% include "_theme_boot.html" %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body class="center auth">
+  <label class="theme-switch" title="主题：跟随系统 / 日间 / 夜间">
+    <span class="theme-icon" aria-hidden="true">🌗</span>
+    <select id="theme-select" aria-label="主题模式">
+      <option value="system">跟随系统</option>
+      <option value="light">日间</option>
+      <option value="dark">夜间</option>
+    </select>
+  </label>
+
+  <div class="auth-wrap">
+    <form class="card login" method="post" action="{{ url_for('login') }}">
+      <div class="login-head">
+        <span class="brand-mark lg" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="16" rx="3"/><path d="M8 2.8v3.4M16 2.8v3.4M3.5 9.5h17"/><path d="m8.6 14.6 2.3 2.2 4.6-4.6"/></svg>
+        </span>
+        <h1>NodeSeek 签到面板</h1>
+        <p class="login-sub">输入面板口令以进入控制台</p>
+      </div>
+      {% if is_first %}
+        <p class="alert">尚未设置面板口令。请在服务器上执行：<br>
+          <code>sudo -u nscheckin /opt/nscheckin/venv/bin/python /opt/nscheckin/tools/set_password.py</code>
+        </p>
+      {% else %}
+        {% if error %}<p class="alert">{{ error }}</p>{% endif %}
+        <label class="field-lock">面板口令
+          <input type="password" name="password" autocomplete="current-password" autofocus required placeholder="••••••••">
+        </label>
+        <button type="submit" class="block">登录</button>
+      {% endif %}
+    </form>
+    <p class="auth-foot">仅限授权访问 · 会话经签名保护</p>
+  </div>
+
+  <script src="{{ url_for('static', filename='theme.js') }}"></script>
+</body>
+</html>

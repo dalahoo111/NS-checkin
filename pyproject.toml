@@ -1,0 +1,11 @@
+[project]
+name = "nscheckin"
+version = "1.0.0"
+description = "Self-hosted NodeSeek multi-account check-in panel with a two-way Telegram bridge"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = ["Flask", "waitress", "APScheduler", "curl_cffi", "cryptography", "requests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,29 @@
+[Unit]
+Description=nscheckin - NodeSeek check-in panel & Telegram bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nscheckin
+Group=nscheckin
+WorkingDirectory=/opt/nscheckin
+Environment=NS_PANEL_HOST=127.0.0.1
+Environment=NS_PANEL_PORT=8791
+Environment=NS_PANEL_DATA=/opt/nscheckin/data
+Environment=TZ=Asia/Shanghai
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/nscheckin/venv/bin/python -m nscheckin
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/nscheckin/data
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

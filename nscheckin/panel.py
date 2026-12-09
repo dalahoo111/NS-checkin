@@ -19,6 +19,7 @@ from typing import Any, Callable
 
 from flask import Flask, jsonify, redirect, render_template, request, session, url_for
 
+from . import bridge as bridge_mod
 from . import service
 from . import solvers
 from .store import Store, normalize_login_mode
@@ -404,11 +405,15 @@ def create_app(store: Store, sched) -> Flask:
             jobs = len(inner.get_jobs()) if running else 0
         except Exception:
             running, jobs = False, 0
+        # 私信桥：bridge 为 up/down/off，Kuma 用关键字 "bridge":"up" 单独监控；detail 只给原因码。
+        bridge, bridge_detail = bridge_mod.health()
         return jsonify(
             {
                 "ok": True,
                 "ts": int(time.time()),
                 "scheduler": "ready" if (running and jobs) else "not-ready",
+                "bridge": bridge,
+                "bridge_detail": bridge_detail,
             }
         )
 

@@ -87,7 +87,24 @@ NS_PANEL_DATA=./data python -m nscheckin
 - `none`：不配打码，账号密码登录和 Cookie 自动续期不可用
 - `yescaptcha`：YesCaptcha 托管服务（付费密钥）
 - `cloudfreed`：自建 CloudFreed 服务
-- `browser`：自建浏览器打码服务，接口约定为 `POST {base}/solve`，请求头 `X-Auth-Token`，请求体 `{"siteurl": ...}`，返回 `{"ok": true, "token": ...}`。本仓库**不包含**这个服务，需要自己实现。
+- `browser`：自建浏览器服务（推荐）。本仓库**不包含**这个服务，需要自己实现，接口约定见下文。
+
+#### 自建浏览器服务的接口约定
+
+两个接口都要带请求头 `X-Auth-Token`：
+
+| 接口 | 请求体 | 返回 | 用途 |
+|---|---|---|---|
+| `POST {base}/solve` | `{"siteurl": ...}` | `{"ok": true, "token": ...}` | 登录时取 Turnstile token |
+| `POST {base}/fetch` | `{"url", "method", "headers", "body", "cookie", "binary"}` | `{"ok": true, "status", "text", "account_challenged", "b64", "content_type"}` | 代发主站请求 |
+
+配了 `browser` 之后，发往 `www.nodeseek.com` 的请求（签到、积分流水查询、Telegram 桥）都交给 `/fetch`，由真浏览器发出。原因是 NodeSeek 的 Cloudflare 会间歇性给机房 IP 弹验证：真浏览器能自己过，curl_cffi 过不去，转交给它的 `cf_clearance` 也不被认（TLS 指纹对不上）。没配 `browser` 时退回 curl_cffi。登录接口和 RSS 仍走 curl_cffi。
+
+`/fetch` 的约定：
+
+- `cookie` 是账号 Cookie。服务应先匿名打开首页过验证，再把 Cookie 注入一个独立的浏览器上下文，然后在页面里用 `fetch(..., {credentials: 'include'})` 发请求。
+- 匿名也过不了验证时，返回 `ok: false`，`error` 里写明「安全验证页」，面板会判为服务器 IP 被风控。匿名能过、带账号过不了时，返回 `account_challenged: true`，面板会按 Cookie 失效处理。
+- `binary: true` 用于取图片（表情）：响应不是 `text/html` 时，`text` 是 base64，并且 `b64: true`。
 
 ---
 

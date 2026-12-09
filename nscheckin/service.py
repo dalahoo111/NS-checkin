@@ -28,6 +28,8 @@ from .store import SHANGHAI, Store, normalize_login_mode, now_str
 log = logging.getLogger("nscheckin.service")
 
 RUN_LOCK = threading.Lock()
+BLOCKED_RETRY_MINUTES = 30
+BLOCKED_RETRY_MAX = 8
 
 # 按账号的签到锁：防止手动签到与定时任务对同一账号并发（run_all 的 RUN_LOCK 不变）
 _ACCOUNT_LOCKS: dict[int, threading.Lock] = {}
@@ -195,6 +197,12 @@ def _run_account_locked(store: Store, account_id: int, *, trigger: str) -> dict[
         store.update_account(account_id, {"cookie_ok": 0})
         extra_alert = _renew_hint(login_mode, username, password, settings, solver_key)
 
+    if outcome.result == core.BLOCKED:
+        if trigger in ("schedule", "catch_up"):
+            outcome.message = f"{outcome.message}；每 {BLOCKED_RETRY_MINUTES} 分钟自动重试，不用重新登录"
+        elif trigger != "blocked_retry":
+            outcome.message = f"{outcome.message}；请过一会儿再点「立即签到」，不用重新登录"
+
     message = (outcome.message or outcome.result) + relogin_note
     base_message = message  # 未拼接 extra_alert 的说明，供 need_cookie 通知作 reason
     if extra_alert:
@@ -219,7 +227,8 @@ def _run_account_locked(store: Store, account_id: int, *, trigger: str) -> dict[
                     login_mode=login_mode,
                 ),
             )
-    elif acc.get("tg_enabled"):
+    elif acc.get("tg_enabled") and not (outcome.result == core.BLOCKED and trigger == "blocked_retry"):
+        # 被风控：只在第一次报；重试期间静默，重试成功时按正常结果通知
         should_send = (not outcome.ok) or (not acc.get("tg_only_fail"))
         if should_send:
             tg_message_id = _notify_account(
@@ -526,6 +535,21 @@ def test_telegram(store: Store, account_id: int) -> dict[str, Any]:
     if res.ok:
         return {"ok": True, "message": f"已送达，message_id={res.message_id}"}
     return {"ok": False, "message": f"发送失败：{res.error}"}
+
+
+def run_accounts(store: Store, ids: list[int], *, trigger: str) -> list[dict[str, Any]]:
+    """只跑指定账号（被风控后的重试用），同样串行、与整批任务互斥。"""
+    if not RUN_LOCK.acquire(blocking=False):
+        return [{"ok": False, "result": "skip", "message": "已有签到任务在运行，本次跳过", "id": i} for i in ids]
+    try:
+        results = []
+        for idx, aid in enumerate(ids):
+            if idx:
+                time.sleep(ACCOUNT_GAP_SECONDS)
+            results.append(run_account(store, aid, trigger=trigger))
+        return results
+    finally:
+        RUN_LOCK.release()
 
 
 def missing_today(store: Store) -> list[dict[str, Any]]:

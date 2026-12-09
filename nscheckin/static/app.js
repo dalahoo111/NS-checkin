@@ -8,6 +8,7 @@ const RESULT_TEXT = {
   already: '今日已签到',
   invalid: 'Cookie 失效',
   forbidden: '被 Cloudflare 拦截',
+  blocked: 'IP 被风控，稍后重试',
   fail: '签到失败',
   error: '执行异常',
   skip: '已跳过',

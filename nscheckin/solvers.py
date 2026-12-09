@@ -161,6 +161,39 @@ class SelfHostedSolver(_Base):
         return token
 
 
+class SolverBlocked(SolverError):
+    """浏览器匿名也过不了 Cloudflare 验证（服务器 IP 被风控）。"""
+
+
+def browser_fetch(settings: dict[str, str], client_key: str, method: str, url: str,
+                  headers: dict[str, str], body: str | None, cookie: str,
+                  timeout: int = 180, binary: bool = False) -> dict | None:
+    """让自建浏览器（ns-solver /fetch）代发请求，返回 {status, text, account_challenged}。
+
+    没有配置自建浏览器时返回 None（调用方退回 curl_cffi）。"""
+    if (settings.get("solver_type") or "").lower() not in ("browser", "selfhosted"):
+        return None
+    base = (settings.get("solver_base") or "").rstrip("/")
+    if not base or not client_key:
+        return None
+    payload = {"url": url, "method": method, "headers": headers, "body": body, "cookie": cookie}
+    if binary:
+        payload["binary"] = True   # 图片等二进制：ns-solver 以 base64 回传（b64=true）
+    resp = requests.post(f"{base}/fetch",
+                         json=payload,
+                         headers={"X-Auth-Token": client_key}, timeout=timeout)
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise SolverError(f"代发服务返回非 JSON（HTTP {resp.status_code}）") from exc
+    if not data.get("ok"):
+        err = str(data.get("error") or "未知错误")
+        if "安全验证页" in err:
+            raise SolverBlocked(err)
+        raise SolverError(f"代发失败：{err}")
+    return data
+
+
 class NoopSolver(_Base):
     def solve(self, *, url: str, sitekey: str) -> str:
         raise SolverError("未配置打码服务，无法自动登录")

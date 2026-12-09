@@ -65,6 +65,8 @@ def format_account_result(*, label: str, username: str, mode: str, result: str, 
         head = "✅ 签到成功"
     elif result == "already":
         head = "🟡 今日已签到"
+    elif result == "blocked":
+        head = "🚧 服务器 IP 被 NodeSeek 风控，签到稍后自动重试"
     else:
         head = "❌ 签到失败"
     who = label or username or "未命名账号"

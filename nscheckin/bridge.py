@@ -25,14 +25,17 @@ dm_owner_chat_id / dm_interval，密钥 dm_bot_token、dm_nodeimage_key（Fernet
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import logging
+import os
 import re
 import threading
 import time
 import urllib.parse
 from html.parser import HTMLParser
+from pathlib import Path
 from typing import Any, Callable
 
 import requests
@@ -51,9 +54,20 @@ NODEIMAGE_UPLOAD = "https://api.nodeimage.com/api/upload"
 DRAND = "https://api.drand.sh/8990e7a9aaed2ffed73dbd7092123d6f289930540d7651336225dc172e51b2ce/public/{round}"
 
 ALERT_AFTER = 3
+CF_BLOCK = "__cf_block__"      # ns_request 的哨兵：本机 IP 被 NodeSeek 的 Cloudflare 安全验证拦截
+CF_BACKOFF = 300               # IP 被风控（浏览器匿名也过不了验证）时 5 分钟探测一次
+ACTIVITY_PERIOD = 60           # 提及/回复/RSS 约 60 秒查一次
+POST_BUDGET = 3                # 每轮最多抓几个帖子页
+POST_TTL = 600                 # 同一帖子页 10 分钟内复用（仅当缓存里确有所需楼层时）
+POST_REFRESH_MIN = 60          # 缓存页缺目标楼层时，距上次抓取至少隔这么久才重抓
+ACT_DEFER_MAX = 1800           # 提及/回复的正文取不到时最多等 30 分钟，超时才退回只推标题
 MAX_TG_TEXT = 3500
 TG_POLL_TIMEOUT = 50
+NS_STALE_MIN = 600             # /healthz：NS 侧超过这么久（且 ≥5 个轮询周期）没成功过一轮就判 down
+TG_STALE = 300                 # /healthz：TG getUpdates 超过这么久没成功返回就判 down（长轮询 50s 一次）
 MAX_FILE = 20 * 1024 * 1024
+MAX_ACT_PHOTOS = 6             # 回复/提及/关注动态每条最多附几张图（表情也算），多的只给链接
+NS_STATIC = NSB + "/static/"   # 主站静态资源（表情等）：普通请求会被 Cloudflare 拦，走浏览器并落本地缓存
 SEEN_LIMIT = 500
 UNREAD = "👀 "
 ANIMALS = list("🐶🐱🐭🐹🐰🦊🐻🐼🐨🐯🦁🐮🐷🐸🐵🐔🐧🐦🐤🦆🦉🐺🐴🦄🐝🐢🐙🦀🐬🐳")
@@ -96,18 +110,27 @@ def ns_request(method: str, url: str, cookie: str, body: dict | None = None,
         headers["Cookie"] = cookie
     if method == "POST":
         headers.update({"Content-Type": "application/json", "Origin": NSB})
-    resp, _ver, err = core._request(
-        method, url, headers=headers, json_data=body,
-        allow_fingerprint_retry=(method == "GET"),
-    )
+    # 主站请求由 core._request 交给常驻浏览器代发（验证由浏览器自己过）；不换指纹重试。
+    resp, _ver, err = core._request(method, url, headers=headers, json_data=body, allow_fingerprint_retry=False)
     if resp is None:
-        return None, err
+        # 浏览器匿名都过不了验证 = 服务器 IP 被风控；其它是网络/浏览器故障，结果不明
+        return (403, CF_BLOCK) if core.ip_blocked() else (None, err)
     if "json" not in accept:
         return resp.status, resp.text
     try:
         return resp.status, resp.json()
     except Exception:
         return resp.status, None
+
+
+def ns_bytes(url: str, cookie: str) -> bytes:
+    """主站二进制资源（表情图片）：由常驻浏览器代取，复用桥所用账号的上下文。"""
+    return core.browser_get_bytes(url, cookie)
+
+
+def is_cf_block(text: str) -> bool:
+    t = (text or "")[:4000].lower()
+    return ("security check" in t or "just a moment" in t or "cf-chl" in t or "__cf$cv$params" in t)
 
 
 def tg_request(token: str, method: str, payload: dict, timeout: int = 20, files: dict | None = None) -> dict:
@@ -199,7 +222,7 @@ def _text(n: _Node, skip: frozenset = frozenset()) -> str:
             elif c.tag in skip or c.tag in ("script", "style"):
                 continue
             elif c.tag == "img":
-                out.append("[图片]")
+                out.append("[表情]" if "sticker" in c.cls() else "[图片]")
             else:
                 if c.tag in _BLOCK:
                     out.append("\n")
@@ -210,6 +233,26 @@ def _text(n: _Node, skip: frozenset = frozenset()) -> str:
     rec(n)
     lines = [re.sub(r"[ \t\u00a0]+", " ", ln).strip() for ln in "".join(out).splitlines()]
     return "\n".join(ln for ln in lines if ln)
+
+
+def _images(n: _Node, skip: frozenset = frozenset()) -> list[str]:
+    """按出现顺序收集图片（正文配图与表情）的绝对地址；skip 里的子树（如引用块）不收。"""
+    out: list[str] = []
+
+    def rec(x: _Node) -> None:
+        for c in x.children:
+            if isinstance(c, str) or c.tag in skip or c.tag in ("script", "style"):
+                continue
+            if c.tag == "img":
+                src = (c.attrs.get("src") or c.attrs.get("data-src") or "").strip()
+                url = urllib.parse.urljoin(NSB + "/", src) if src and not src.startswith("data:") else ""
+                if url.startswith(("https://", "http://")) and url not in out:
+                    out.append(url)
+            else:
+                rec(c)
+
+    rec(n)
+    return out
 
 
 def parse_post(page: str) -> dict[str, Any]:
@@ -227,7 +270,7 @@ def parse_post(page: str) -> dict[str, Any]:
             if n.tag == "h1" and n.parent is not None and "post-title" in n.parent.cls():
                 title = _text(n)
                 break
-    body, comments = "", {}
+    body, body_images, comments = "", [], {}
     for n in nodes:
         if n.tag != "li" or "content-item" not in n.cls():
             continue
@@ -246,13 +289,15 @@ def parse_post(page: str) -> dict[str, Any]:
                 p = p.parent
             if not nested:
                 quotes.append(_text(b))
-        item = {"quote": "\n".join(q for q in quotes if q), "reply": _text(art, frozenset({"blockquote"}))}
+        item = {"quote": "\n".join(q for q in quotes if q), "reply": _text(art, frozenset({"blockquote"})),
+                "images": _images(art, frozenset({"blockquote"}))}
         if n.attrs.get("id") == "0":
             body = _text(art)
+            body_images = _images(art)
         cid = n.attrs.get("data-comment-id")
         if cid:
             comments[cid] = item
-    return {"title": title, "body": body, "comments": comments}
+    return {"title": title, "body": body, "body_images": body_images, "comments": comments}
 
 
 # ================================================================ RSS
@@ -463,8 +508,11 @@ class Bridge:
         fetch: Callable[[str], bytes] = http_get,
         upload: Callable[..., str] = nodeimage_upload,
         clock: Callable[[], float] = time.time,
+        nsfetch: Callable[[str, str], bytes] = ns_bytes,
     ) -> None:
         self.store, self.ns, self.tg, self.fetch, self.upload, self.clock = store, ns, tg, fetch, upload, clock
+        self.nsfetch = nsfetch
+        self.static_dir = Path(store.db_path).parent / "ns-static"
         self.account_id = int(store.get("dm_account_id") or 0)
         self.owner = str(store.get("dm_owner_chat_id") or "").strip()
         self.token = store.get_secret("dm_bot_token")
@@ -472,7 +520,14 @@ class Bridge:
         self.interval = max(15, int(store.get("dm_interval") or 30))
         self.my_uid = int(store.get("dm_my_uid") or 0)
         self.fail_count, self.alerted, self.cycle_n = 0, False, 0
+        self.cf_blocked = False
+        self.act_every = max(1, round(ACTIVITY_PERIOD / self.interval))
+        self.post_budget = POST_BUDGET
+        self._post_cache: dict = {}
         self.last_ok = ""
+        self.started_at = clock()
+        self.last_ok_ts = 0.0          # NS 侧最近一次成功的时间戳（给 /healthz 用）
+        self.last_tg_ok_ts = 0.0       # TG getUpdates 最近一次成功返回
         self.stop = threading.Event()
         self.lock = threading.RLock()
         with store._db() as conn:
@@ -550,9 +605,34 @@ class Bridge:
             d = self._send(text, None, None)
         return int(d["result"]["message_id"]) if d.get("ok") else None
 
+    def _image_bytes(self, url: str) -> bytes:
+        """外站图床直接下载；主站静态资源（表情）走浏览器，并按 URL 落本地缓存——表情是固定一套，取一次就够。"""
+        if not url.startswith(NSB + "/"):
+            return self.fetch(url)
+        if not url.startswith(NS_STATIC):
+            return self.nsfetch(url, self._cookie())
+        path = urllib.parse.urlparse(url).path
+        name = hashlib.sha1(url.encode()).hexdigest()[:20] + (os.path.splitext(path)[1][:6] or ".img")
+        cached = self.static_dir / name
+        try:
+            return cached.read_bytes()
+        except OSError:
+            pass
+        blob = self.nsfetch(url, self._cookie())
+        if not blob or len(blob) > MAX_FILE:
+            raise ValueError("empty or too large")
+        try:
+            self.static_dir.mkdir(mode=0o700, exist_ok=True)
+            tmp = cached.with_suffix(cached.suffix + ".tmp")
+            tmp.write_bytes(blob)
+            tmp.replace(cached)
+        except OSError as exc:
+            log.warning("表情缓存写入失败：%s", type(exc).__name__)
+        return blob
+
     def _photo(self, url: str, thread: int | None) -> dict:
         try:
-            blob = self.fetch(url)
+            blob = self._image_bytes(url)
         except Exception as exc:
             return {"ok": False, "description": f"download {type(exc).__name__}"}
         p: dict[str, Any] = {"chat_id": self.owner}
@@ -656,7 +736,8 @@ class Bridge:
         if ok:
             if self.alerted:
                 self.say("✅ NodeSeek 桥已恢复")
-            self.fail_count, self.alerted, self.last_ok = 0, False, now_str()
+            self.fail_count, self.alerted, self.cf_blocked, self.last_ok = 0, False, False, now_str()
+            self.last_ok_ts = self.clock()
             return
         self.fail_count += 1
         log.warning("拉取失败（第 %d 次）：%s", self.fail_count, why)
@@ -666,16 +747,49 @@ class Bridge:
                      f"原因：{html.escape(why[:200])}\n"
                      "多半是登录失效：请到签到面板重新登录该账号，恢复后会自动续上。")
 
+    def _cf_blocked(self, where: str) -> None:
+        """浏览器匿名都过不了 NS 的 Cloudflare 验证（服务器 IP 被风控）：跟登录无关。
+        连续 ALERT_AFTER 轮才告警，偶发一次静默；之后 5 分钟探测一次。"""
+        self.fail_count += 1
+        self.cf_blocked = True
+        log.warning("%s 被 Cloudflare 风控（浏览器也过不了验证，第 %d 次）", where, self.fail_count)
+        if self.fail_count >= ALERT_AFTER and not self.alerted:
+            self.alerted = True
+            self.say("⚠️ <b>NodeSeek 风控了服务器 IP</b>\n"
+                     "浏览器连续几轮都过不了 Cloudflare 验证（与登录无关，<b>不用</b>重新登录）。\n"
+                     "桥每 5 分钟探测一次，恢复后会自动通知你。")
+
     # ------------------------------------------------------------ 帖子
-    def _post_page(self, post_id: int, page: int = 1) -> dict | None:
+    def _post_page(self, post_id: int, page: int = 1, budgeted: bool = True,
+                   need_cid: str | None = None) -> dict | None:
+        """抓帖子页（带缓存与每轮额度）。
+
+        need_cid：调用方要找的楼层 comment_id。缓存页只有在确实包含该楼层时才算命中——
+        帖子页是会长楼的，比通知更早抓的缓存里不会有新楼层，按时间命中会把新回复的正文弄丢。
+        缓存缺楼层时，距上次抓取不足 POST_REFRESH_MIN 就不重抓，直接返回旧页（调用方据此判定未取到）。
+        """
+        key = (post_id, page)
+        hit = self._post_cache.get(key)
+        if hit and self.clock() - hit[0] < POST_TTL:
+            if need_cid is None or need_cid in hit[1].get("comments", {}):
+                return hit[1]
+            if self.clock() - hit[0] < POST_REFRESH_MIN:
+                return hit[1]
+        if budgeted:
+            if self.post_budget <= 0:
+                return None  # 本轮额度用完：只推列表信息，不抓正文
+            self.post_budget -= 1
         st, text = self.ns("GET", f"{NSB}/post-{post_id}-{page}", self._cookie(), accept="text/html")
         if st != 200 or not isinstance(text, str) or "<html" not in text[:3000].lower():
             return None
         try:
-            return parse_post(text)
+            info = parse_post(text)
         except Exception:
             log.exception("解析帖子失败 post=%s", post_id)
             return None
+        self._post_cache = {k: v for k, v in self._post_cache.items() if self.clock() - v[0] < POST_TTL}
+        self._post_cache[key] = (self.clock(), info)
+        return info
 
     # ------------------------------------------------------------ NS→TG 私信
     def poll_dm(self) -> int:
@@ -684,6 +798,9 @@ class Bridge:
             self._health(False, "账号没有 Cookie")
             return 0
         status, data = self.ns("GET", "message/list", cookie)
+        if data == CF_BLOCK:
+            self._cf_blocked("message/list")
+            return 0
         if status != 200 or not isinstance(data, dict) or data.get("success") is not True:
             self._health(False, f"message/list HTTP {status}")
             return 0
@@ -736,6 +853,9 @@ class Bridge:
                     body += f"\n\n<b>{html.escape(info['title'][:200])}</b>"
                     if info["body"]:
                         body += f"\n<blockquote expandable>{html.escape(info['body'][:800])}</blockquote>"
+                    extra = [u for u in info.get("body_images") or [] if u not in imgs]
+                    body += self._more_images(len(extra))
+                    imgs = imgs + extra[:MAX_ACT_PHOTOS]
             return self.deliver("system", body, photos=imgs) is not None
         body = html.escape(text)[:MAX_TG_TEXT]
         ids = self.deliver("dm", body, uid=peer, name=name, photos=imgs,
@@ -795,6 +915,11 @@ class Bridge:
 
     # ------------------------------------------------------------ 提及 / 回复
     def poll_activity(self, kind: str) -> int:
+        """提及/回复：按 id 顺序推送，必须带上楼层正文。
+
+        正文取不到（额度用完 / 抓页失败 / 页里还没有这一楼）时不推、不记已读，本类停在这一条，
+        下一轮再试；等满 ACT_DEFER_MAX 仍取不到，才推标题并注明原因。等待起点存库，重启不丢。
+        """
         path = {"at": "at-me/list?page=1", "reply": "reply-to-me/list?page=1"}[kind]
         st, data = self.ns("GET", path, self._cookie())
         if st != 200 or not isinstance(data, dict) or not isinstance(data.get("data"), list):
@@ -802,38 +927,79 @@ class Bridge:
             return 0
         entries = data["data"]
         key = f"br_act_{kind}"
+        pkey = f"br_act_{kind}_pending"
         seen = self._jget(key, None)
         if seen is None:
             self._jset(key, [int(e["id"]) for e in entries][:SEEN_LIMIT])
             return 0
+        pending = {str(k): float(v) for k, v in (self._jget(pkey, {}) or {}).items()}
         seen_set, n = set(seen), 0
         for e in sorted(entries, key=lambda x: int(x["id"])):
             eid = int(e["id"])
             if eid in seen_set:
                 continue
             if int(e.get("commenter_id") or 0) != self.my_uid:
-                if self.deliver(kind, self._format_activity(kind, e)) is None:
+                status, c = self._activity_comment(e)
+                if status != "ok":
+                    since = pending.setdefault(str(eid), self.clock())
+                    if self.clock() - since < ACT_DEFER_MAX:
+                        log.info("%s id=%s 正文暂未取到（%s），下轮重试", kind, eid, status)
+                        break
+                    log.warning("%s id=%s 等待 %ds 仍未取到正文（%s），只推标题", kind, eid, ACT_DEFER_MAX, status)
+                photos = list((c or {}).get("images") or [])[:MAX_ACT_PHOTOS]
+                if self.deliver(kind, self._format_activity(kind, e, c, status), photos=photos) is None:
                     break
                 n += 1
+            pending.pop(str(eid), None)
             seen.insert(0, eid)
             seen_set.add(eid)
             self._jset(key, seen[:SEEN_LIMIT])
+        live = {str(int(e["id"])) for e in entries}
+        pending = {k: v for k, v in pending.items() if k in live and int(k) not in seen_set}
+        if pending != (self._jget(pkey, {}) or {}):
+            self._jset(pkey, pending)
         return n
 
-    def _format_activity(self, kind: str, e: dict) -> str:
+    @staticmethod
+    def _activity_page(e: dict) -> int:
         floor = int(e.get("floor_id") or 0)
-        page = max(1, -(-floor // 10)) if floor > 0 else 1
-        url = f"{NSB}/post-{e.get('post_id')}-{page}#{floor}"
+        return max(1, -(-floor // 10)) if floor > 0 else 1
+
+    def _activity_comment(self, e: dict) -> tuple[str, dict | None]:
+        """取通知对应楼层：ok=拿到；nopage=额度用完或抓页失败；missing=页面里没有这一楼。"""
+        pid, cid = int(e.get("post_id") or 0), str(e.get("comment_id") or "")
+        if not pid or not cid:
+            return "missing", None
+        info = self._post_page(pid, self._activity_page(e), need_cid=cid)
+        if info is None:
+            return "nopage", None
+        c = info.get("comments", {}).get(cid)
+        return ("ok", c) if c else ("missing", None)
+
+    @staticmethod
+    def _more_images(n: int) -> str:
+        return f"\n<i>（还有 {n - MAX_ACT_PHOTOS} 张图没发，点链接查看）</i>" if n > MAX_ACT_PHOTOS else ""
+
+    def _format_activity(self, kind: str, e: dict, c: dict | None, status: str = "ok") -> str:
+        floor = int(e.get("floor_id") or 0)
+        url = f"{NSB}/post-{e.get('post_id')}-{self._activity_page(e)}#{floor}"
         who = html.escape(str(e.get("commenter_name") or "NodeSeek 用户"))
         head = f"📣 <b>{who}</b> 提及了你" if kind == "at" else f"💬 <b>{who}</b> 回复了你"
         lines = [head, f'<a href="{html.escape(url)}">{html.escape(str(e.get("title") or "NodeSeek 帖子"))}</a> · {floor}楼']
-        info = self._post_page(int(e.get("post_id") or 0), page) if e.get("post_id") else None
-        c = (info or {}).get("comments", {}).get(str(e.get("comment_id")))
         if c:
             if c["quote"]:
                 lines.append(f"<blockquote>{html.escape(c['quote'][:500])}</blockquote>")
             if c["reply"]:
                 lines.append(html.escape(c["reply"][:1500]))
+            elif not c.get("images"):
+                lines.append("<i>（这一楼没有文字内容）</i>")
+            more = self._more_images(len(c.get("images") or []))
+            if more:
+                lines.append(more.strip())
+        elif status == "missing":
+            lines.append("<i>（帖子页里找不到这一楼，可能已被删除或隐藏，点链接查看）</i>")
+        else:
+            lines.append("<i>（正文一直没取到，点链接查看）</i>")
         return "\n".join(lines)
 
     # ------------------------------------------------------------ RSS 监控
@@ -842,7 +1008,7 @@ class Bridge:
         if self.store.get("br_rss_enabled", "1") != "1" or not rules:
             return 0
         st, xml = self.ns("GET", RSS_URL, "", accept="application/rss+xml, application/xml, text/xml")
-        if st != 200 or not isinstance(xml, str):
+        if st != 200 or not isinstance(xml, str) or xml == CF_BLOCK:
             log.warning("RSS HTTP %s", st)
             return 0
         posts = parse_rss(xml)
@@ -875,7 +1041,7 @@ class Bridge:
         if not info:
             return "链接不对：需要 NodeSeek 抽奖页链接（含 post、time、count 参数）"
         lid = f"{info['post']}:{info['time']}"
-        page = self._post_page(info["post"])
+        page = self._post_page(info["post"], budgeted=False)
         title = (page or {}).get("title") or f"帖子 {info['post']}"
         with self.store._db() as conn:
             conn.execute("INSERT OR REPLACE INTO br_lucky(id, url, title, draw_at, status, result, created_at) "
@@ -962,6 +1128,8 @@ class Bridge:
                 self._track_read(uid, content, thread)
             except Exception:
                 log.exception("已读跟踪失败")
+        elif data == CF_BLOCK:
+            self.say("❌ 没发出去：服务器 IP 正被 NodeSeek 风控拦截，等解封后再发", reply_to=mid, thread=thread)
         elif status is None:
             self.say("⚠️ 发送结果不明（网络异常），为防重复没有重试，请到 NS 网页确认。", reply_to=mid, thread=thread)
         else:
@@ -1116,7 +1284,7 @@ class Bridge:
             topics = conn.execute("SELECT count(*) FROM br_topics WHERE kind='dm'").fetchone()[0]
             unread = conn.execute("SELECT count(*) FROM br_read").fetchone()[0]
             lucky = conn.execute("SELECT count(*) FROM br_lucky WHERE status='pending'").fetchone()[0]
-        return (f"<b>NodeSeek 桥</b>\n状态：{'⏸ 暂停' if self.paused else ('⚠️ 拉取失败' if self.alerted else '✅ 运行中')}"
+        return (f"<b>NodeSeek 桥</b>\n状态：{'⏸ 暂停' if self.paused else ('🚧 服务器 IP 被 NS 风控，5 分钟探测一次' if self.cf_blocked else ('⚠️ 拉取失败' if self.alerted else '✅ 运行中'))}"
                 f"{' · 🔕 静音' if self.silent else ''}\n"
                 f"账号 uid：<code>{self.my_uid}</code> · 每 {self.interval}s 拉一次\n"
                 f"最近一次正常：{self.last_ok or '-'}\n私信话题 {topics} 个 · 等对方已读 {unread} 条\n"
@@ -1130,6 +1298,7 @@ class Bridge:
                        timeout=TG_POLL_TIMEOUT + 15)
         if not data.get("ok"):
             raise RuntimeError(f"getUpdates: {str(data.get('description'))[:200]}")
+        self.last_tg_ok_ts = self.clock()
         for upd in data.get("result") or []:
             self.store.set("dm_tg_offset", str(int(upd["update_id"]) + 1))
             try:
@@ -1148,11 +1317,12 @@ class Bridge:
         if self.paused:
             return
         self.cycle_n += 1
+        self.post_budget = POST_BUDGET
         self.poll_dm()
-        if self.alerted:
+        if self.alerted or self.cf_blocked:
             return
         self._safe(self.poll_read, "read")
-        if self.cycle_n % 2 == 1:
+        if self.cycle_n % self.act_every == 1 % self.act_every:
             self._safe(lambda: self.poll_activity("at"), "at")
             self._safe(lambda: self.poll_activity("reply"), "reply")
             self._safe(self.poll_rss, "rss")
@@ -1180,16 +1350,47 @@ class Bridge:
     def start(self) -> None:
         self._safe(self.welcome, "welcome")
         for fn, pause, name in (
-            (self.cycle, lambda: self.interval if not self.alerted else 300, "ns-poll"),
+            (self.cycle, lambda: CF_BACKOFF if self.cf_blocked else (300 if self.alerted else self.interval), "ns-poll"),
             (self.poll_tg, lambda: 0, "tg-poll"),
         ):
             threading.Thread(target=self._loop, args=(fn, pause, name), name=f"dm-{name}", daemon=True).start()
         log.info("NodeSeek 桥已启动：account=%d interval=%ds", self.account_id, self.interval)
 
+    def health(self) -> tuple[str, str]:
+        """给 /healthz 的 (bridge, detail)。bridge 只有 up/down 两值，供 Kuma 关键字 `"bridge":"up"`。
+        暂停是用户主动操作，算 up；已告警（登录失效/被 NS 风控连续多轮）或两侧任一长时间无成功则 down。"""
+        if self.paused:
+            return "up", "paused"
+        if self.alerted:
+            return "down", "cf-blocked" if self.cf_blocked else "alerted"
+        now = self.clock()
+        if now - (self.last_ok_ts or self.started_at) > max(NS_STALE_MIN, 5 * self.interval):
+            return "down", "ns-stale"
+        if now - (self.last_tg_ok_ts or self.started_at) > TG_STALE:
+            return "down", "tg-stale"
+        return "up", "ok"
+
+
+_ACTIVE: Bridge | None = None
+
+
+def health() -> tuple[str, str]:
+    """进程内桥的健康状态；没配置或没启动返回 ("off", "off")。"""
+    b = _ACTIVE
+    if b is None:
+        return "off", "off"
+    try:
+        return b.health()
+    except Exception:
+        log.exception("桥健康检查出错")
+        return "down", "error"
+
 
 def maybe_start(store: Store) -> Bridge | None:
+    global _ACTIVE
     if not Bridge.configured(store):
         return None
     b = Bridge(store)
     b.start()
+    _ACTIVE = b
     return b

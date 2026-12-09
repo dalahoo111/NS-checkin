@@ -104,14 +104,32 @@ class PanelScheduler:
                 log.info("随机窗口：本次等待 %d 秒后执行", delay)
                 time.sleep(delay)
         log.info("开始执行每日签到")
-        self.runner(self.store, trigger="schedule")
+        self._after_run(self.runner(self.store, trigger="schedule"))
+
+    # ---------------- 被风控后的重试 ----------------
+    def _after_run(self, results, attempt: int = 0) -> None:
+        from . import service
+        ids = [r["id"] for r in (results or []) if r.get("id") and r.get("result") in ("blocked", "skip")]
+        if not ids:
+            return
+        if attempt >= service.BLOCKED_RETRY_MAX:
+            log.warning("被风控重试已达 %d 次，放弃：%s（23:30 巡检会告警）", attempt, ids)
+            return
+        when = datetime.now(SHANGHAI) + timedelta(minutes=service.BLOCKED_RETRY_MINUTES)
+        self.sched.add_job(self._retry_job, "date", run_date=when, args=[ids, attempt + 1],
+                           id="blocked-retry", replace_existing=True, misfire_grace_time=1800)
+        log.info("账号 %s 被风控，%s 第 %d 次重试", ids, when.strftime("%H:%M"), attempt + 1)
+
+    def _retry_job(self, ids, attempt: int) -> None:
+        from . import service
+        self._after_run(service.run_accounts(self.store, list(ids), trigger="blocked_retry"), attempt)
 
     def _watchdog_job(self) -> None:
         """只对"当天完全没跑过"的账号补一次告警，避免与源侧失败通知重复。"""
         from . import service
 
         for item in service.missing_today(self.store):
-            if item["ran"]:
+            if item["ran"] and item.get("last_result") != "blocked":
                 continue
             acc = self.store.get_account(item["id"])
             if not acc or not acc.get("tg_enabled"):
@@ -126,7 +144,8 @@ class PanelScheduler:
                     [
                         "<b>⚠️ 今日未执行签到</b>",
                         f"账号：<code>{notify._esc(item['label'])}</code>",
-                        "原因：当天没有产生任何签到记录（可能任务未运行）",
+                        ("原因：服务器 IP 一直被 NodeSeek 风控，自动重试都没成功"
+                         if item["ran"] else "原因：当天没有产生任何签到记录（可能任务未运行）"),
                         "处理：打开签到面板点「立即签到」",
                     ]
                 ),
@@ -150,7 +169,7 @@ class PanelScheduler:
 
         def _job():
             time.sleep(45)
-            self.runner(self.store, trigger="catch_up")
+            self._after_run(self.runner(self.store, trigger="catch_up"))
 
         threading.Thread(target=_job, name="catch-up", daemon=True).start()
 

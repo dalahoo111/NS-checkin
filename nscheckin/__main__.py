@@ -15,7 +15,7 @@ import sys
 
 from waitress import serve
 
-from . import bridge, panel, service
+from . import bridge, core, panel, service, solvers
 from .scheduler import PanelScheduler
 from .store import Store
 
@@ -32,6 +32,16 @@ def main() -> int:
     )
     os.makedirs(DATA_DIR, exist_ok=True)
     store = Store(os.path.join(DATA_DIR, "nscheckin.db"), os.path.join(DATA_DIR, "master.key"))
+
+    # 发往主站的请求交给自建浏览器服务（/fetch）代发；未配置时退回 curl_cffi
+    def _browser_fetch(method, url, headers, body, cookie, binary=False):
+        try:
+            return solvers.browser_fetch(store.all_settings(), store.get_secret("solver_client_key"),
+                                         method, url, headers, body, cookie, binary=binary)
+        except solvers.SolverBlocked as exc:
+            raise core.BrowserBlocked(str(exc)) from exc
+
+    core.set_browser_fetch(_browser_fetch)
 
     sched = PanelScheduler(store, service.run_all)
     sched.start()

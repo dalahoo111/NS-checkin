@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import re
 import secrets
 import time
@@ -56,6 +58,10 @@ FORBIDDEN = "forbidden"  # Cloudflare 挑战/403，Cookie 可能失效
 INVALID = "invalid"  # Cookie 失效 / 账号未登录
 FAIL = "fail"        # 业务失败
 ERROR = "error"      # 网络或解析异常
+BLOCKED = "blocked"  # 服务器 IP 被 NodeSeek 的 Cloudflare 风控（与 Cookie 无关，稍后自动重试）
+
+HOME_PAGE = "https://www.nodeseek.com/"
+BLOCKED_MSG = "服务器 IP 被 NodeSeek 风控拦截（不带 Cookie 访问首页也是 403，与登录无关）"
 
 SUCCESS_RESULTS = (OK, ALREADY)
 
@@ -165,6 +171,73 @@ def _is_cf_challenge(text: str) -> bool:
     return ("just a moment" in t) or ("cf-chl" in t) or ("challenge" in t and "cloudflare" in t)
 
 
+# ---- 浏览器代发 --------------------------------------------------------------
+# 发往 www.nodeseek.com 的请求统一交给常驻真浏览器（ns-solver /fetch）在页面里用 fetch 发出：
+# TLS/HTTP2 指纹、cf_clearance 都是浏览器自己的，Cloudflare 的验证由浏览器自己过。
+# （2026-12-04 复盘：curl_cffi 的 JA4 与真 Chrome 对不上，转交给它的 cf_clearance 6/6 不被认。）
+# 区分两种被拦：
+#   · 匿名都过不了验证 → 服务器 IP 被风控（ip_blocked() 为真，结果记 BLOCKED，稍后重试）
+#   · 匿名能过、带账号被验证 → 账号 Cookie 失效（返回 403 验证页，按 Cookie 失效处理）
+_BROWSER_FETCH = None               # callable(method, url, headers, body, cookie) -> dict | None
+IP_BLOCK_TTL = 600                  # 最近一次「匿名都过不了」的结论保留 10 分钟
+_IP_BLOCKED_AT = 0.0
+
+
+class BrowserBlocked(RuntimeError):
+    """浏览器匿名也过不了 Cloudflare 验证：服务器 IP 被风控。"""
+
+
+def set_browser_fetch(fn) -> None:
+    global _BROWSER_FETCH
+    _BROWSER_FETCH = fn
+
+
+def ip_blocked() -> bool:
+    return bool(_IP_BLOCKED_AT) and time.time() - _IP_BLOCKED_AT < IP_BLOCK_TTL
+
+
+def _via_browser(method: str, url: str, headers: dict[str, str], json_data: Any,
+                 timeout: int) -> tuple[Resp | None, str | None] | None:
+    """返回 None 表示浏览器代发不可用（未配置），调用方走 curl_cffi。"""
+    global _IP_BLOCKED_AT
+    if _BROWSER_FETCH is None or (urllib.parse.urlparse(url).hostname or "").lower() != "www.nodeseek.com":
+        return None
+    cookie = next((v for k, v in headers.items() if k.lower() == "cookie"), "")
+    hdrs = {k: v for k, v in headers.items() if k.lower() != "cookie"}
+    body = None if json_data is None else json.dumps(json_data, ensure_ascii=False)
+    try:
+        out = _BROWSER_FETCH(method, url, hdrs, body, cookie)
+    except BrowserBlocked as exc:
+        _IP_BLOCKED_AT = time.time()
+        return None, f"服务器 IP 被风控：{str(exc)[:200]}"
+    except Exception as exc:  # noqa: BLE001
+        return None, f"浏览器代发失败：{type(exc).__name__}: {str(exc)[:200]}"
+    if out is None:
+        return None
+    _IP_BLOCKED_AT = 0.0
+    return Resp(int(out.get("status") or 0), str(out.get("text") or "")), None
+
+
+def browser_get_bytes(url: str, cookie: str = "") -> bytes:
+    """经常驻浏览器取主站二进制资源（如表情图片）。失败抛异常，调用方自行降级。"""
+    global _IP_BLOCKED_AT
+    if _BROWSER_FETCH is None:
+        raise RuntimeError("浏览器代发未配置")
+    if (urllib.parse.urlparse(url).hostname or "").lower() != "www.nodeseek.com":
+        raise ValueError("只代取 www.nodeseek.com 的资源")
+    try:
+        out = _BROWSER_FETCH("GET", url, {"Accept": "image/avif,image/webp,image/png,image/*;q=0.8"},
+                             None, cookie, binary=True)
+    except BrowserBlocked:
+        _IP_BLOCKED_AT = time.time()
+        raise
+    if not out:
+        raise RuntimeError("浏览器代发不可用")
+    if int(out.get("status") or 0) != 200 or not out.get("b64"):
+        raise RuntimeError(f"取资源失败 HTTP {out.get('status')} {str(out.get('content_type') or '')[:40]}")
+    return base64.b64decode(out.get("text") or "")
+
+
 def _request(
     method: str,
     url: str,
@@ -181,6 +254,11 @@ def _request(
     """
     global _IMPERSONATE_CACHE
 
+    via = _via_browser(method, url, headers, json_data, timeout)
+    if via is not None:
+        resp, err = via
+        return resp, "browser", err
+
     order = list(IMPERSONATE_CANDIDATES)
     if _IMPERSONATE_CACHE and _IMPERSONATE_CACHE in order:
         order.remove(_IMPERSONATE_CACHE)
@@ -195,7 +273,8 @@ def _request(
     for ver in order:
         used = ver
         try:
-            resp = CLIENT.request(method, url, headers=headers, json_data=json_data, timeout=timeout, impersonate=ver)
+            resp = CLIENT.request(method, url, headers=headers, json_data=json_data,
+                                  timeout=timeout, impersonate=ver)
         except AssertionError:
             raise
         except Exception as exc:  # 指纹不被支持 / 网络异常
@@ -408,6 +487,8 @@ def checkin(cookie: str, lucky: bool) -> Outcome:
     if pre is True:
         return Outcome(ALREADY, state, lucky, confirmed=True, cookie_valid=True)
     if pre is None:
+        if ip_blocked():
+            return Outcome(BLOCKED, BLOCKED_MSG, lucky, cookie_valid=None)
         if state in (INVALID, FORBIDDEN):
             return Outcome(INVALID, err or "Cookie 失效", lucky, cookie_valid=False)
         # 只读接口都不通：不做盲目 POST
@@ -425,6 +506,9 @@ def checkin(cookie: str, lucky: bool) -> Outcome:
         if post is True:
             return Outcome(OK, f"签到已由流水确认：{msg or '响应异常但已入账'}", lucky,
                            confirmed=True, cookie_valid=True)
+        if post is None and ip_blocked():
+            # POST 被拦在 Cloudflare 前面、流水也查不了：交给重试，重试会先查流水，不会重复签
+            return Outcome(BLOCKED, f"{BLOCKED_MSG}；签到请求结果待重试时以流水确认", lucky, cookie_valid=None)
         if result == FORBIDDEN and post is False:
             return Outcome(INVALID, f"Cookie 失效或触发 Cloudflare：{msg}", lucky, cookie_valid=False)
         if post is False:

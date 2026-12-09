@@ -71,6 +71,9 @@ class PanelTests(unittest.TestCase):
         # 监控要靠这个字段区分「进程活着」和「排程真的加载了」
         self.assertIn("scheduler", data)
         self.assertIn(data["scheduler"], ("ready", "not-ready"))
+        # 私信桥单独监控用 "bridge":"up"；测试进程里没启动桥 → off
+        self.assertIn(data["bridge"], ("up", "down", "off"))
+        self.assertIn("bridge_detail", data)
 
     # ---- 状态接口（曾因缺 import 直接 500）----
     def test_state_endpoint_works(self):

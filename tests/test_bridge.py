@@ -22,6 +22,19 @@ POST_HTML = """<!DOCTYPE html><html><body>
 <article class="post-content"><blockquote><p>被引用的话<blockquote>更深</blockquote></p></blockquote><p>我的回复 <img src="a.png"></p></article></li></ul>
 </body></html>"""
 
+STICKER = "https://www.nodeseek.com/static/image/sticker/xhj/003.png"
+EXT_IMG = "https://cdn.nodeimage.com/i/abc.png"
+EXT_IMG2 = "https://wsrv.nl/?url=x&default=y"
+IMG_HTML = """<!DOCTYPE html><html><body>
+<div class="post-title"><h1><a class="post-title-link" href="/post-5-1">带图帖</a></h1></div>
+<ul><li data-comment-id="90" id="0" class="content-item"><article class="post-content"><p>主楼 <img src="https://wsrv.nl/?url=x&amp;default=y" alt="s"></p></article></li>
+<li data-comment-id="91" id="2" class="content-item"><article class="post-content">
+<blockquote><p>引用 <img src="https://img.example.com/quoted.png"></p></blockquote>
+<p>好耶 <img class="sticker" src="/static/image/sticker/xhj/003.png" loading="lazy" alt="xhj003"> 看图 <img src="https://cdn.nodeimage.com/i/abc.png" alt="image"></p></article></li>
+<li data-comment-id="92" id="3" class="content-item"><article class="post-content"><p>重复 <img src="https://cdn.nodeimage.com/i/abc.png"><img src="https://cdn.nodeimage.com/i/abc.png"></p></article></li>
+<li data-comment-id="93" id="4" class="content-item"><article class="post-content"><p><img class="sticker" src="/static/image/sticker/xhj/003.png" alt="xhj003"></p></article></li></ul>
+</body></html>"""
+
 RSS = """<rss><channel>
 <item><title><![CDATA[出香港便宜小鸡]]></title><link>https://www.nodeseek.com/post-901-1</link><category>trade</category><description>d1</description></item>
 <item><title>香港测试机</title><link>https://www.nodeseek.com/post-902-1</link><category>trade</category></item>
@@ -36,6 +49,7 @@ class FakeNS:
         self.at, self.reply, self.viewed = [], [], set()
         self.rss = "<rss></rss>"
         self.floors = []
+        self.post_html, self.post_status = POST_HTML, 200
 
     def add(self, mid, s, r, content="hi"):
         self.msgs.append((mid, s, r, content))
@@ -67,7 +81,7 @@ class FakeNS:
         if url.startswith("reply-to-me/"):
             return 200, {"success": True, "data": self.reply}
         if url.startswith(d.NSB + "/post-"):
-            return 200, POST_HTML
+            return self.post_status, self.post_html
         if url == d.RSS_URL:
             return 200, self.rss
         if "/api/content/floor-data" in url:
@@ -100,6 +114,8 @@ class FakeTG:
             return {"ok": True, "result": {"message_id": self.next_id}}
         if method == "getFile":
             return {"ok": True, "result": {"file_path": "photos/x.jpg"}}
+        if method == "getUpdates":
+            return {"ok": True, "result": []}
         return {"ok": True, "result": True}
 
 
@@ -127,7 +143,14 @@ class BridgeTests(unittest.TestCase):
             self.uploads.append((name, data, mime))
             return "https://cdn.nodeimage.com/i/up.png"
 
-        self.b = d.Bridge(self.store, ns=self.ns, tg=self.tg, fetch=fetch, upload=upload, clock=lambda: self.now)
+        self.nsfetched = []
+
+        def nsfetch(url, cookie):
+            self.nsfetched.append(url)
+            return b"STICKER"
+
+        self.b = d.Bridge(self.store, ns=self.ns, tg=self.tg, fetch=fetch, upload=upload, clock=lambda: self.now,
+                          nsfetch=nsfetch)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -145,6 +168,54 @@ class BridgeTests(unittest.TestCase):
 
     def ns_sends(self):
         return [c for c in self.ns.calls if c[1] == "message/send"]
+
+    # ---------------- /healthz 健康状态
+    def test_health_up_after_both_sides_ok(self):
+        self.b.poll_dm()
+        self.b.poll_tg()
+        self.assertEqual(self.b.health(), ("up", "ok"))
+
+    def test_health_grace_then_stale_without_success(self):
+        self.assertEqual(self.b.health(), ("up", "ok"))             # 刚启动有宽限期
+        self.now += d.TG_STALE + 1
+        self.assertEqual(self.b.health(), ("down", "tg-stale"))
+        self.b.poll_tg()
+        self.assertEqual(self.b.health(), ("up", "ok"))
+        self.now += max(d.NS_STALE_MIN, 5 * self.b.interval) - d.TG_STALE
+        self.b.poll_tg()
+        self.assertEqual(self.b.health(), ("down", "ns-stale"))
+
+    def test_health_down_when_alerted_and_recovers(self):
+        self.b.poll_tg()
+        self.ns.list_status = 403
+        for _ in range(d.ALERT_AFTER):
+            self.b.poll_dm()
+        self.assertEqual(self.b.health(), ("down", "alerted"))
+        self.ns.list_status = 200
+        self.b.poll_dm()
+        self.assertEqual(self.b.health(), ("up", "ok"))
+
+    def test_health_down_when_cf_blocked_alerted(self):
+        self.ns.list_status = 200
+        orig = self.ns.__call__
+        self.b.ns = lambda m, u, c, body=None, accept="application/json": (403, d.CF_BLOCK) if u == "message/list" else orig(m, u, c, body, accept)
+        for _ in range(d.ALERT_AFTER):
+            self.b.poll_dm()
+        self.assertEqual(self.b.health(), ("down", "cf-blocked"))
+
+    def test_health_paused_counts_as_up(self):
+        self.store.set("dm_paused", "1")
+        self.now += 10 * d.NS_STALE_MIN
+        self.assertEqual(self.b.health(), ("up", "paused"))
+
+    def test_module_health_off_when_not_started(self):
+        old, d._ACTIVE = d._ACTIVE, None
+        try:
+            self.assertEqual(d.health(), ("off", "off"))
+            d._ACTIVE = self.b
+            self.assertEqual(d.health(), ("up", "ok"))
+        finally:
+            d._ACTIVE = old
 
     # ---------------- 私信
     def test_configured(self):
@@ -314,6 +385,81 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("我的回复 [图片]", text)
         self.assertEqual(self.b.poll_activity("reply"), 0)
 
+    # ---------------- 提及 / 回复：正文必须取到才推
+    def _reply(self, eid, cid, floor, **kw):
+        return dict({"id": eid, "post_id": 5, "comment_id": cid, "floor_id": floor, "title": "T",
+                     "commenter_id": 9, "commenter_name": "Bob"}, **kw)
+
+    def _post_calls(self):
+        return len([c for c in self.ns.calls if "/post-" in c[1]])
+
+    def test_activity_stale_page_cache_refetches_new_floor(self):
+        """回归（2026-11-30）：缓存页早于新楼层，2-7 楼只推了标题。"""
+        self.ns.reply = [self._reply(1, 77, 3)]
+        self.b.poll_activity("reply")                     # 基线
+        self.ns.reply = [self._reply(2, 77, 3), self._reply(1, 77, 3)]
+        self.assertEqual(self.b.poll_activity("reply"), 1)   # 抓页并缓存（只有 77）
+        self.ns.post_html = POST_HTML.replace("</ul>", '<li data-comment-id="88" id="4" class="content-item">'
+                                              '<article class="post-content"><p>新的四楼</p></article></li></ul>')
+        self.ns.reply = [self._reply(3, 88, 4)] + self.ns.reply
+        self.now += 10                                    # 缓存太新：不重抓，也不推
+        self.assertEqual(self.b.poll_activity("reply"), 0)
+        self.assertNotIn("新的四楼", self.tg.sent()[-1]["text"])
+        self.now += d.POST_REFRESH_MIN
+        self.b.post_budget = d.POST_BUDGET
+        self.assertEqual(self.b.poll_activity("reply"), 1)
+        self.assertIn("新的四楼", self.tg.sent()[-1]["text"])
+        self.assertEqual(self._post_calls(), 2)
+        self.assertEqual(self.store.get("br_act_reply_pending"), "{}")
+
+    def test_activity_waits_when_budget_exhausted_and_keeps_order(self):
+        self.ns.reply = [self._reply(1, 77, 3)]
+        self.b.poll_activity("reply")
+        self.ns.reply = [self._reply(3, 11, 0), self._reply(2, 77, 3), self._reply(1, 77, 3)]
+        self.b.post_budget = 0
+        sent = len(self.tg.sent())
+        self.assertEqual(self.b.poll_activity("reply"), 0)
+        self.assertEqual(len(self.tg.sent()), sent)       # 一条都没推，3 也没越过 2
+        self.assertNotIn(2, json.loads(self.store.get("br_act_reply")))
+        self.b.post_budget = d.POST_BUDGET
+        self.assertEqual(self.b.poll_activity("reply"), 2)
+        texts = [m["text"] for m in self.tg.sent()[sent:]]
+        self.assertIn("我的回复", texts[0])
+        self.assertIn("主楼正文", texts[1])
+
+    def test_activity_fetch_failure_falls_back_after_deadline(self):
+        self.ns.reply = [self._reply(1, 77, 3)]
+        self.b.poll_activity("reply")
+        self.ns.reply = [self._reply(2, 77, 3)] + self.ns.reply
+        self.ns.post_status = 403
+        self.assertEqual(self.b.poll_activity("reply"), 0)
+        self.assertIn("2", json.loads(self.store.get("br_act_reply_pending")))
+        # 重启后等待起点仍在
+        self.b = d.Bridge(self.store, ns=self.ns, tg=self.tg, clock=lambda: self.now)
+        self.now += d.ACT_DEFER_MAX - 1
+        self.assertEqual(self.b.poll_activity("reply"), 0)
+        self.now += 2
+        self.assertEqual(self.b.poll_activity("reply"), 1)
+        self.assertIn("正文一直没取到", self.tg.sent()[-1]["text"])
+        self.assertEqual(self.store.get("br_act_reply_pending"), "{}")
+
+    def test_activity_deleted_floor_notes_reason(self):
+        self.ns.reply = [self._reply(1, 77, 3)]
+        self.b.poll_activity("reply")
+        self.ns.reply = [self._reply(2, 999, 3)] + self.ns.reply
+        self.assertEqual(self.b.poll_activity("reply"), 0)
+        self.now += d.ACT_DEFER_MAX
+        self.b.post_budget = d.POST_BUDGET
+        self.assertEqual(self.b.poll_activity("reply"), 1)
+        self.assertIn("可能已被删除", self.tg.sent()[-1]["text"])
+
+    def test_post_page_cache_requires_needed_floor(self):
+        self.assertIsNotNone(self.b._post_page(5, need_cid="77"))
+        self.b._post_page(5, need_cid="77")               # 命中
+        self.now += d.POST_REFRESH_MIN
+        self.b._post_page(5, need_cid="88")               # 缓存缺 88 → 重抓
+        self.assertEqual(self._post_calls(), 2)
+
     # ---------------- RSS
     def test_rss_rules_block_and_board(self):
         self.ns.rss = RSS
@@ -361,11 +507,134 @@ class BridgeTests(unittest.TestCase):
         self.b.poll_dm()
         self.assertIn("已恢复", self.tg.sent()[-1]["text"])
 
+    def test_cf_block_alerts_once_with_right_reason_and_backs_off(self):
+        orig = self.ns.__class__.__call__
+        blocked = {"on": True}
+
+        def call(slf, method, url, cookie, body=None, accept="application/json"):
+            if blocked["on"]:
+                slf.calls.append((method, url, body))
+                return 403, d.CF_BLOCK
+            return orig(slf, method, url, cookie, body, accept)
+
+        self.ns.__class__.__call__ = call
+        try:
+            for _ in range(2):
+                self.b.cycle()
+            # 偶发被拦（不到 ALERT_AFTER 轮）不告警
+            self.assertFalse(any("风控了服务器 IP" in p["text"] for p in self.tg.sent()))
+            for _ in range(2):
+                self.b.cycle()
+            texts = [p["text"] for p in self.tg.sent()]
+            self.assertEqual(len([x for x in texts if "风控了服务器 IP" in x]), 1)
+            self.assertFalse(any("重新登录该账号" in x for x in texts))
+            self.assertTrue(self.b.cf_blocked)
+            # 被拦时每轮只发 message/list 一个请求，不再拉提及/回复/RSS
+            self.assertTrue(all(c[1] == "message/list" for c in self.ns.calls))
+            blocked["on"] = False
+            self.b.cycle()
+            self.assertFalse(self.b.cf_blocked)
+            self.assertIn("已恢复", self.tg.sent()[-1]["text"])
+        finally:
+            self.ns.__class__.__call__ = orig
+
+    def test_is_cf_block(self):
+        self.assertTrue(d.is_cf_block("<title>NodeSeek | security check</title>"))
+        self.assertTrue(d.is_cf_block("<title>Just a moment...</title>"))
+        self.assertFalse(d.is_cf_block('{"success":false}'))
+
+    def test_post_page_budget_and_cache(self):
+        self.b.post_budget = 1
+        self.assertIsNotNone(self.b._post_page(5))
+        self.assertIsNotNone(self.b._post_page(5))      # 命中缓存，不占额度
+        self.assertIsNone(self.b._post_page(6))         # 额度用完
+        self.assertIsNotNone(self.b._post_page(6, budgeted=False))
+        self.assertEqual(len([c for c in self.ns.calls if "/post-" in c[1]]), 2)
+
     def test_parse_post(self):
         p = d.parse_post(POST_HTML)
         self.assertEqual(p["title"], "出 HK 小鸡")
         self.assertEqual(p["body"], "主楼正文")
         self.assertEqual(p["comments"]["77"]["reply"], "我的回复 [图片]")
+        self.assertEqual(p["comments"]["77"]["images"], ["https://www.nodeseek.com/a.png"])
+
+    # ---------------- 帖子/回复里的图片与表情（2026-12-09：原先只剩「[图片]」文字）
+    def test_parse_post_images_and_stickers(self):
+        p = d.parse_post(IMG_HTML)
+        c = p["comments"]["91"]
+        self.assertEqual(c["reply"], "好耶 [表情] 看图 [图片]")
+        self.assertEqual(c["images"], [STICKER, EXT_IMG])           # 顺序保持，引用块里的图不收
+        self.assertNotIn("https://img.example.com/quoted.png", c["images"])
+        self.assertEqual(p["body_images"], [EXT_IMG2])
+        self.assertEqual(d.parse_post(IMG_HTML)["comments"]["92"]["images"], [EXT_IMG])  # 重复只收一次
+
+    def test_activity_sends_images_and_stickers(self):
+        self.ns.post_html = IMG_HTML
+        self.ns.reply = [self._reply(1, 91, 2)]
+        self.b.poll_activity("reply")                     # 基线
+        self.ns.reply = [self._reply(2, 91, 2), self._reply(1, 91, 2)]
+        self.assertEqual(self.b.poll_activity("reply"), 1)
+        self.assertIn("好耶 [表情] 看图 [图片]", self.tg.sent()[-1]["text"])
+        self.assertEqual(len(self.tg.sent("sendPhoto")), 2)
+        self.assertEqual(self.nsfetched, [STICKER])        # 表情走浏览器
+        self.assertIn(EXT_IMG, self.fetched)               # 外站图床直接下
+        self.assertNotIn(STICKER, self.fetched)
+
+    def test_sticker_cached_on_disk(self):
+        self.assertEqual(self.b._image_bytes(STICKER), b"STICKER")
+        self.assertEqual(self.b._image_bytes(STICKER), b"STICKER")
+        self.assertEqual(self.nsfetched, [STICKER])        # 第二次读缓存，不再打主站
+        self.assertEqual(len(list(self.b.static_dir.iterdir())), 1)
+
+    def test_sticker_fetch_failure_falls_back_to_link(self):
+        def boom(url, cookie):
+            raise RuntimeError("blocked")
+        self.b.nsfetch = boom
+        self.assertIsNotNone(self.b.deliver("reply", "x", photos=[STICKER]))
+        self.assertIn(STICKER, self.tg.sent()[-1]["text"])
+        self.assertFalse(self.b.static_dir.exists() and any(self.b.static_dir.iterdir()))
+
+    def test_activity_caps_photos(self):
+        many = "".join(f'<img src="https://img.example.com/{i}.png">' for i in range(d.MAX_ACT_PHOTOS + 3))
+        self.ns.post_html = IMG_HTML.replace("<p>重复", f"<p>{many}重复")
+        self.ns.reply = [self._reply(1, 92, 3)]
+        self.b.poll_activity("reply")
+        self.ns.reply = [self._reply(2, 92, 3), self._reply(1, 92, 3)]
+        self.assertEqual(self.b.poll_activity("reply"), 1)
+        self.assertEqual(len(self.tg.sent("sendPhoto")), d.MAX_ACT_PHOTOS)
+        self.assertIn("还有 4 张图没发", self.tg.sent()[-1]["text"])
+
+    def test_image_only_floor_not_marked_empty(self):
+        self.ns.post_html = IMG_HTML
+        self.ns.reply = [self._reply(1, 93, 4)]
+        self.b.poll_activity("reply")
+        self.ns.reply = [self._reply(2, 93, 4), self._reply(1, 93, 4)]
+        self.assertEqual(self.b.poll_activity("reply"), 1)
+        self.assertNotIn("没有文字内容", self.tg.sent()[-1]["text"])
+        self.assertEqual(self.nsfetched, [STICKER])
+
+    def test_browser_get_bytes(self):
+        import base64
+        from nscheckin import core
+        calls = []
+
+        def fake(method, url, headers, body, cookie, binary=False):
+            calls.append((url, cookie, binary))
+            if url.endswith("/404.png"):
+                return {"status": 404, "b64": False, "text": "nf"}
+            return {"status": 200, "b64": True, "content_type": "image/png", "text": base64.b64encode(b"PNG").decode()}
+
+        old = core._BROWSER_FETCH
+        core.set_browser_fetch(fake)
+        try:
+            self.assertEqual(core.browser_get_bytes(STICKER, "c=1"), b"PNG")
+            self.assertEqual(calls[-1], (STICKER, "c=1", True))
+            with self.assertRaises(RuntimeError):
+                core.browser_get_bytes("https://www.nodeseek.com/static/404.png")
+            with self.assertRaises(ValueError):
+                core.browser_get_bytes("https://evil.example.com/x.png")
+        finally:
+            core.set_browser_fetch(old)
 
 
 if __name__ == "__main__":

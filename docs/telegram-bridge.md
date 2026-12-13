@@ -11,6 +11,10 @@
 
 如果没开 Threaded Mode，桥会退回到在主对话里推送，回私信时需要对转发过来的消息点「回复」。
 
+好友话题名是「用户名 (LV x xxx天)」：等级和注册天数取自对方的公开资料（`/api/account/getInfo/<uid>`），
+每个话题最多每天刷新一次，避免频繁请求；取不到资料时话题名只显示用户名，下次刷新再补上。
+对方尚未通读你的消息时，话题名前会加 👀。
+
 ## 2. 准备 NodeImage Key（可选）
 
 从 Telegram 发图片到 NodeSeek 时，图片会先上传到 [NodeImage](https://www.nodeimage.com) 图床再以 Markdown 发出，需要 API Key（在 NodeImage 个人设置里获取）。不配也能用，只是不能从 TG 往 NS 发图。

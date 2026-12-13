@@ -87,7 +87,11 @@ class FakeNS:
         if "/api/content/floor-data" in url:
             return 200, {"success": True, "data": self.floors}
         if "/api/account/getInfo/" in url:
-            return 200, {"success": True, "detail": {"member_name": "Newbie"}}
+            self.info_calls = getattr(self, "info_calls", 0) + 1
+            if getattr(self, "info_fail", False):
+                return 403, None
+            return 200, {"success": True, "detail": {"member_name": "Newbie", "rank": 3,
+                                                     "created_at": "2026-06-26T16:16:44.000Z"}}
         raise AssertionError(url)
 
 
@@ -239,7 +243,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.b.poll_dm(), 3)
         topics = self.tg.sent("createForumTopic")
         self.assertEqual(len(topics), 2)
-        self.assertTrue(topics[0]["name"].endswith("Peer"))
+        self.assertEqual(topics[0]["name"], "Peer (LV 3 202天)")
         sends = self.tg.sent()
         self.assertEqual(sends[0]["text"], "a&lt;b")
         self.assertEqual(sends[0]["message_thread_id"], sends[1]["message_thread_id"])
@@ -368,8 +372,62 @@ class BridgeTests(unittest.TestCase):
 
     def test_to_command_opens_topic_and_sends(self):
         self.b.handle_update(self.msg("/to 321 你好呀"))
-        self.assertTrue(self.tg.sent("createForumTopic")[0]["name"].endswith("Newbie"))
+        self.assertEqual(self.tg.sent("createForumTopic")[0]["name"], "Newbie (LV 3 202天)")
         self.assertEqual(self.ns_sends()[0][2], {"receiverUid": 321, "content": "你好呀", "markdown": False})
+
+    # ---------------- 私信话题名：名字 (LV x xxx天)
+    def test_dm_topic_name_has_level_and_days_no_emoji(self):
+        self.ns.add(5, PEER, ME)
+        self.b.poll_dm()
+        self.ns.add(6, PEER, ME, "hi")
+        self.b.poll_dm()
+        self.assertEqual(self.tg.sent("createForumTopic")[0]["name"], "Peer (LV 3 202天)")
+
+    def test_dm_topic_name_falls_back_to_name_when_info_fails(self):
+        self.ns.info_fail = True
+        self.ns.add(5, PEER, ME)
+        self.b.poll_dm()
+        self.ns.add(6, PEER, ME, "hi")
+        self.b.poll_dm()
+        self.assertEqual(self.tg.sent("createForumTopic")[0]["name"], "Peer")
+
+    def _legacy_topic(self, uid=PEER, name="🐶 Old", thread=77):
+        with self.store._db() as conn:
+            conn.execute("INSERT INTO br_topics(kind, ns_uid, thread_id, name) VALUES('dm',?,?,?)", (uid, thread, name))
+
+    def _edits(self):
+        return self.tg.sent("editForumTopic")
+
+    def test_refresh_renames_legacy_topic_once_per_day(self):
+        self._legacy_topic()
+        self.assertEqual(self.b.refresh_dm_names(), 1)
+        self.assertEqual(self._edits()[-1], {"chat_id": OWNER, "message_thread_id": 77, "name": "Newbie (LV 3 202天)"})
+        self.assertEqual(self.b._topic_row("dm", PEER)["name"], "Newbie (LV 3 202天)")
+        self.assertEqual(self.b.refresh_dm_names(), 0)          # 当天不再刷
+        self.now += 86400
+        self.b.peer_info.clear()
+        self.assertEqual(self.b.refresh_dm_names(), 1)          # 隔天天数 +1
+        self.assertEqual(self._edits()[-1]["name"], "Newbie (LV 3 203天)")
+
+    def test_refresh_keeps_unread_mark_and_limits_per_cycle(self):
+        self._legacy_topic(PEER, "🐶 A", 77)
+        self._legacy_topic(300, "🐱 B", 78)
+        with self.store._db() as conn:
+            conn.execute("INSERT INTO br_read(ns_msg_id, ns_uid, thread_id, created_at) VALUES(1,?,77,?)", (PEER, self.now))
+        self.assertEqual(self.b.refresh_dm_names(), 1)
+        self.assertEqual(len(self._edits()), 1)
+        self.assertEqual(self.b.refresh_dm_names(), 1)
+        names = {p["message_thread_id"]: p["name"] for p in self._edits()}
+        self.assertEqual(names[77], "👀 Newbie (LV 3 202天)")
+        self.assertEqual(names[78], "Newbie (LV 3 202天)")
+
+    def test_refresh_retries_when_info_fails(self):
+        self._legacy_topic()
+        self.ns.info_fail = True
+        self.assertEqual(self.b.refresh_dm_names(), 0)
+        self.assertEqual(self._edits(), [])
+        self.ns.info_fail = False
+        self.assertEqual(self.b.refresh_dm_names(), 1)
 
     # ---------------- 提及 / 回复
     def test_activity_baseline_then_new_with_content(self):

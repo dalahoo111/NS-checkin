@@ -1,6 +1,6 @@
 [project]
 name = "nscheckin"
-version = "1.1.0"
+version = "1.1.1"
 description = "Self-hosted NodeSeek multi-account check-in panel with a two-way Telegram bridge"
 readme = "README.md"
 license = { text = "MIT" }

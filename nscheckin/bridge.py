@@ -4,7 +4,8 @@
 bot 需在 BotFather 开 Threaded Mode：所有内容按「话题」分窗口推送到 owner 私聊。
 
 话题：
-- 每个 NS 好友一个私信话题（随机动物图标 + 名字）。在话题里直接发文字/图片 = 回给他。
+- 每个 NS 好友一个私信话题（名字 + 论坛等级 + 注册天数，如「名字 (LV 5 169天)」，每天刷新一次）。
+  在话题里直接发文字/图片 = 回给他。
   对方未读时话题名带 👀，读了自动去掉。
 - 📢 系统：NS 系统通知（关注的用户发新帖会附帖子标题和正文摘要、投喂、点赞等）。
 - 📣 提及 / 💬 回复：at-me / reply-to-me，附帖子标题、引用和回复正文。
@@ -34,6 +35,7 @@ import re
 import threading
 import time
 import urllib.parse
+from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
@@ -70,7 +72,9 @@ MAX_ACT_PHOTOS = 6             # 回复/提及/关注动态每条最多附几张
 NS_STATIC = NSB + "/static/"   # 主站静态资源（表情等）：普通请求会被 Cloudflare 拦，走浏览器并落本地缓存
 SEEN_LIMIT = 500
 UNREAD = "👀 "
-ANIMALS = list("🐶🐱🐭🐹🐰🦊🐻🐼🐨🐯🦁🐮🐷🐸🐵🐔🐧🐦🐤🦆🦉🐺🐴🦄🐝🐢🐙🦀🐬🐳")
+PEER_INFO_TTL = 6 * 3600       # 好友等级/注册时间（getInfo）内存缓存
+DM_NAME_REFRESH = 86400        # 每个私信话题名（天数会变）最多一天刷新一次
+DM_NAME_PER_CYCLE = 1          # 每轮最多刷新几个话题名，避免集中请求 getInfo
 KIND_TOPICS = {
     "system": ("📢 系统", 16766590),
     "at": ("📣 提及", 16478047),
@@ -524,6 +528,7 @@ class Bridge:
         self.act_every = max(1, round(ACTIVITY_PERIOD / self.interval))
         self.post_budget = POST_BUDGET
         self._post_cache: dict = {}
+        self.peer_info: dict[int, tuple[float, dict]] = {}
         self.last_ok = ""
         self.started_at = clock()
         self.last_ok_ts = 0.0          # NS 侧最近一次成功的时间戳（给 /healthz 用）
@@ -667,7 +672,7 @@ class Bridge:
             if row:
                 return int(row["thread_id"])
             if kind == "dm":
-                tname, color = f"{ANIMALS[uid % len(ANIMALS)]} {name or uid}"[:120], DM_COLOR
+                tname, color = self._dm_name(uid, name), DM_COLOR
             else:
                 tname, color = KIND_TOPICS[kind]
             d = self._call("createForumTopic", {"chat_id": self.owner, "name": tname, "icon_color": color})
@@ -682,6 +687,74 @@ class Bridge:
 
     def _rename(self, thread: int, name: str) -> None:
         self._call("editForumTopic", {"chat_id": self.owner, "message_thread_id": thread, "name": name[:128]})
+
+    # ------------------------------------------------------------ 私信话题名：名字 (LV x xxx天)
+    def _peer_info(self, uid: int) -> dict | None:
+        """getInfo 取 {name, rank, created}（created=注册时刻 epoch 秒）；失败返回 None，不抛。"""
+        hit = self.peer_info.get(uid)
+        if hit and self.clock() - hit[0] < PEER_INFO_TTL:
+            return hit[1]
+        st, d = self.ns("GET", f"{NSB}/api/account/getInfo/{uid}", self._cookie())
+        det = (d or {}).get("detail") if isinstance(d, dict) else None
+        if st != 200 or not isinstance(det, dict):
+            return None
+        info: dict = {"name": str(det.get("member_name") or "")}
+        try:
+            info["rank"] = int(det["rank"])
+        except (KeyError, TypeError, ValueError):
+            pass
+        ca = str(det.get("created_at") or "")
+        if ca:
+            try:
+                info["created"] = datetime.fromisoformat(ca.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                pass
+        self.peer_info[uid] = (self.clock(), info)
+        return info
+
+    def _dm_name(self, uid: int, name: str = "") -> str:
+        """好友话题名（不含 👀）。取不到等级/注册时间时只用名字，之后的刷新会补上。"""
+        info = self._peer_info(uid) or {}
+        base = name or info.get("name") or str(uid)
+        parts = []
+        if "rank" in info:
+            parts.append(f"LV {info['rank']}")
+        if "created" in info:
+            parts.append(f"{max(0, int((self.clock() - info['created']) // 86400))}天")
+        tail = f" ({' '.join(parts)})" if parts else ""
+        return base[:120 - len(tail)] + tail
+
+    def _unread(self, uid: int) -> bool:
+        with self.store._db() as conn:
+            return conn.execute("SELECT 1 FROM br_read WHERE ns_uid=? LIMIT 1", (uid,)).fetchone() is not None
+
+    def refresh_dm_names(self) -> int:
+        """把私信话题名刷新成「名字 (LV x xxx天)」：从没刷新过的优先，每个最多一天一次，每轮最多 DM_NAME_PER_CYCLE 个。"""
+        done = self._jget("br_dm_name_at", {})
+        with self.store._db() as conn:
+            rows = conn.execute("SELECT ns_uid, thread_id, name FROM br_topics WHERE kind='dm'").fetchall()
+        now = self.clock()
+        last = lambda r: float(done.get(str(r["ns_uid"]), 0))
+        due = sorted((r for r in rows if now - last(r) >= DM_NAME_REFRESH), key=last)
+        n = 0
+        for r in due[:DM_NAME_PER_CYCLE]:
+            uid, old = int(r["ns_uid"]), r["name"] or ""
+            info = self._peer_info(uid)
+            if info is None:
+                continue                      # 本轮取不到，下轮再试，不记时间
+            new = self._dm_name(uid, info.get("name") or "")
+            if new != old:
+                d = self._call("editForumTopic", {"chat_id": self.owner, "message_thread_id": int(r["thread_id"]),
+                                                  "name": ((UNREAD if self._unread(uid) else "") + new)[:128]})
+                ok = d.get("ok") or "NOT_MODIFIED" in str(d.get("description") or "")
+                if not ok:
+                    continue
+                with self.store._db() as conn:
+                    conn.execute("UPDATE br_topics SET name=? WHERE kind='dm' AND ns_uid=?", (new, uid))
+                n += 1
+            done[str(uid)] = now
+            self._jset("br_dm_name_at", done)
+        return n
 
     def deliver(self, kind: str, text: str, *, uid: int = 0, name: str = "", photos: list[str] | tuple = (),
                 root_prefix: str = "") -> list[int] | None:
@@ -1327,6 +1400,7 @@ class Bridge:
             self._safe(lambda: self.poll_activity("reply"), "reply")
             self._safe(self.poll_rss, "rss")
         self._safe(self.poll_lucky, "lucky")
+        self._safe(self.refresh_dm_names, "dm-names")
 
     def welcome(self) -> None:
         if self.store.get("br_welcomed") == "1":
